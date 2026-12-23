@@ -41,7 +41,7 @@ jobs:
           	for( int i = 1; i <= gpGlobals->maxClients; i++ )
           	{
           		CBaseEntity *p = UTIL_PlayerByIndex( i );
-          		if( !p || !STRING( p->pev->netname )[0] || ( p->pev->flags & FL_SPECTATOR ) || !p->IsAlive() )
+          		if( !p || !( STRING( p->pev->netname ) )[0] || ( p->pev->flags & FL_SPECTATOR ) || !p->IsAlive() )
           			continue;
           		total++;
           		Vector o = p->pev->origin;
@@ -333,7 +333,7 @@ jobs:
           	for( int n = 1; n <= gpGlobals->maxClients; n++ )
           	{
           		CBasePlayer *p = (CBasePlayer *)UTIL_PlayerByIndex( n );
-          		if( !p || !STRING( p->pev->netname )[0] || !p->IsAlive() || p->IsObserver() )
+          		if( !p || !( STRING( p->pev->netname ) )[0] || !p->IsAlive() || p->IsObserver() )
           			continue;
           		fprintf( f, "P %f %f %f %f %f %f %f %f", p->pev->health, p->pev->armorvalue,
           			p->pev->origin.x, p->pev->origin.y, p->pev->origin.z,
@@ -444,8 +444,8 @@ jobs:
 
           with open("dlls/player.cpp", "a", encoding="latin-1") as f:
               f.write(TEAM)
-          edit("dlls/player.cpp", r"void\s+CBasePlayer\s*::\s*Spawn\s*\(",
-               lambda m: "void CoopRememberWeapon( const char *name );\nvoid CoopTeamSync( CBasePlayer *p );\n\n" + m.group(0))
+          edit("dlls/player.cpp", r'#include\s+"player\.h"',
+               lambda m: m.group(0) + "\nvoid CoopRememberWeapon( const char *name );\nvoid CoopTeamSync( CBasePlayer *p );\n")
           edit("dlls/player.cpp", r"void\s+CBasePlayer\s*::\s*PreThink\s*\([^)]*\)\s*\{",
                lambda m: m.group(0) + "\n\tCoopTeamSync( this );\n")
           edit("dlls/player.cpp", r"(int|BOOL)\s+CBasePlayer\s*::\s*AddPlayerItem\s*\(\s*CBasePlayerItem\s*\*\s*pItem\s*\)\s*\{",
