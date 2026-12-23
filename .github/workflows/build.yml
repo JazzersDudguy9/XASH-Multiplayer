@@ -102,6 +102,371 @@ jobs:
           edit(manifest, r'(su\.xash\.engine\.gamedir"\s+android:value=")[^"]*', r"\1xashmp")
           main = glob.glob("android/**/MainActivity.java", recursive=True)[0]
           edit(main, r'(putExtra\(\s*"gamedir"\s*,\s*)"[^"]*"', r'\1"xashmp"')
+
+          # 4. Team checkpoints
+          CP = r'''
+          static Vector g_cpOrigin, g_cpAngles;
+          static char g_cpMap[64];
+
+          static BOOL CoopHasCheckpoint( void )
+          {
+          	return g_cpMap[0] && !strcmp( g_cpMap, STRING( gpGlobals->mapname ) );
+          }
+
+          // move the player to the checkpoint, or beside it if someone is standing there
+          void CoopGoCheckpoint( CBasePlayer *p )
+          {
+          	if( !CoopHasCheckpoint() )
+          		return;
+
+          	static const float offs[9][2] = { {0,0}, {40,0}, {-40,0}, {0,40}, {0,-40}, {40,40}, {-40,-40}, {40,-40}, {-40,40} };
+          	for( int i = 0; i < 9; i++ )
+          	{
+          		Vector pos = g_cpOrigin + Vector( offs[i][0], offs[i][1], 1 );
+          		TraceResult tr;
+          		UTIL_TraceHull( pos, pos, dont_ignore_monsters, human_hull, p->edict(), &tr );
+          		if( tr.fStartSolid )
+          			continue;
+
+          		UTIL_SetOrigin( p->pev, pos );
+          		p->pev->velocity = g_vecZero;
+          		p->pev->angles = g_cpAngles;
+          		p->pev->fixangle = TRUE;
+          		return;
+          	}
+          	ClientPrint( p->pev, HUD_PRINTCENTER, "Checkpoint is crowded, try again\n" );
+          }
+
+          int CoopCheckpointCommand( edict_t *pEntity, const char *cmd )
+          {
+          	BOOL save = !strcmp( cmd, "checkpoint" );
+          	if( !save && strcmp( cmd, "gocheckpoint" ) )
+          		return 0;
+
+          	CBasePlayer *p = (CBasePlayer *)CBaseEntity::Instance( pEntity );
+          	if( !p->IsAlive() || p->IsObserver() )
+          		return 1;
+
+          	if( save )
+          	{
+          		if( !( p->pev->flags & FL_ONGROUND ) || ( p->pev->flags & FL_DUCKING ) )
+          		{
+          			ClientPrint( p->pev, HUD_PRINTCENTER, "Stand on solid ground to save\n" );
+          			return 1;
+          		}
+          		g_cpOrigin = p->pev->origin;
+          		g_cpAngles = p->pev->v_angle;
+          		strncpy( g_cpMap, STRING( gpGlobals->mapname ), sizeof( g_cpMap ) - 1 );
+          		UTIL_ClientPrintAll( HUD_PRINTCENTER, "Checkpoint saved by %s\n", STRING( p->pev->netname ) );
+          	}
+          	else if( CoopHasCheckpoint() )
+          		CoopGoCheckpoint( p );
+          	else
+          		ClientPrint( p->pev, HUD_PRINTCENTER, "No checkpoint on this map yet\n" );
+
+          	return 1;
+          }
+          '''
+
+          edit("dlls/player.cpp", r"void\s+CBasePlayer\s*::\s*Spawn\s*\(",
+               lambda m: "void CoopGoCheckpoint( CBasePlayer *p );\n\n" + m.group(0))
+          edit("dlls/player.cpp", r"g_pGameRules->GetPlayerSpawnSpot\(\s*this\s*\);",
+               lambda m: m.group(0) + "\n\tCoopGoCheckpoint( this );")
+          with open("dlls/player.cpp", "a", encoding="latin-1") as f:
+              f.write(CP)
+          edit("dlls/client.cpp", r"void\s+ClientCommand\s*\(\s*edict_t\s*\*\s*pEntity\s*\)\s*\{",
+               lambda m: "int CoopCheckpointCommand( edict_t *pEntity, const char *cmd );\n\n" + m.group(0)
+               + "\n\tif( pEntity->pvPrivateData && CoopCheckpointCommand( pEntity, CMD_ARGV( 0 ) ) )\n\t\treturn;\n")
+
+          # 5. CO-OP mode: no deathmatch loadout, shared HEV suit
+          def replace_body(path, pattern, new_body, prefix=""):
+              s = open(path, encoding="latin-1").read()
+              m = re.search(pattern, s)
+              if not m:
+                  raise SystemExit("PATCH FAILED in %s: %s" % (path, pattern))
+              i, depth = m.end(), 1
+              while depth:
+                  depth += {"{": 1, "}": -1}.get(s[i], 0)
+                  i += 1
+              s = s[:m.start()] + prefix + m.group(0) + new_body + "}" + s[i:]
+              open(path, "w", encoding="latin-1").write(s)
+
+          SPAWN = r'''
+          	const char *map = STRING( gpGlobals->mapname );
+          	BOOL intro = !strncmp( map, "c0a0", 4 );
+          	if( intro )
+          		g_coopSuit = 0;
+
+          	// no suit before it has been picked up
+          	BOOL noSuit = intro || !strcmp( map, "c1a0" ) || UTIL_FindEntityByClassname( NULL, "item_suit" ) != NULL;
+          	if( g_coopSuit || !noSuit )
+          		pPlayer->pev->weapons |= ( 1 << WEAPON_SUIT );
+
+          	// keep equipment placed by the map, but no deathmatch weapons
+          	CBaseEntity *pEquip = NULL;
+          	while( ( pEquip = UTIL_FindEntityByClassname( pEquip, "game_player_equip" ) ) )
+          		pEquip->Touch( pPlayer );
+          '''
+
+          replace_body("dlls/multiplay_gamerules.cpp",
+              r"void\s+CHalfLifeMultiplay\s*::\s*PlayerSpawn\s*\([^)]*\)\s*\{", SPAWN, "int g_coopSuit = 0;\n\n")
+
+          SHARE = '''
+          		if( gpGlobals->maxClients > 1 && !( pPlayer->pev->weapons & ( 1 << WEAPON_SUIT ) ) )
+          		{
+          			extern int g_coopSuit;
+          			g_coopSuit = 1;
+          			for( int i = 1; i <= gpGlobals->maxClients; i++ )
+          			{
+          				CBaseEntity *other = UTIL_PlayerByIndex( i );
+          				if( other && other != pPlayer )
+          					other->pev->weapons |= ( 1 << WEAPON_SUIT );
+          			}
+          		}
+          '''
+          edit("dlls/items.cpp", r"(class\s+CItemSuit\b.*?MyTouch\s*\([^)]*\)\s*\{)",
+               lambda m: m.group(1) + SHARE, re.S)
+
+          replace_body("dlls/client.cpp", r"const\s+char\s*\*\s*GetGameDescription\s*\([^)]*\)\s*\{",
+              '\n\treturn "CO-OP";\n')
+
+          # 6. Team weapons and saves on the host's device
+          TEAM = r'''
+          #include <time.h>
+          extern int g_coopSuit;
+          char g_coopWeapons[32][32];
+          int g_coopWeaponCount = 0;
+
+          void CoopRememberWeapon( const char *name )
+          {
+          	// throwables are not shared, or they would refill forever
+          	if( !strcmp( name, "weapon_handgrenade" ) || !strcmp( name, "weapon_satchel" )
+          		|| !strcmp( name, "weapon_tripmine" ) || !strcmp( name, "weapon_snark" ) )
+          		return;
+
+          	for( int i = 0; i < g_coopWeaponCount; i++ )
+          		if( !strcmp( g_coopWeapons[i], name ) )
+          			return;
+
+          	if( g_coopWeaponCount < 32 )
+          	{
+          		strncpy( g_coopWeapons[g_coopWeaponCount], name, 31 );
+          		g_coopWeapons[g_coopWeaponCount++][31] = 0;
+          	}
+          }
+
+          static void CoopRestorePlayer( CBasePlayer *p );
+
+          void CoopTeamSync( CBasePlayer *p )
+          {
+          	static float next[33];
+          	int slot = p->entindex();
+          	if( gpGlobals->maxClients < 2 || slot < 1 || slot > 32 || !p->IsAlive() || p->IsObserver() )
+          		return;
+          	if( gpGlobals->time < next[slot] && next[slot] < gpGlobals->time + 2 )
+          		return;
+          	next[slot] = gpGlobals->time + 1;
+
+          	for( int i = 0; i < g_coopWeaponCount; i++ )
+          		if( !p->HasNamedPlayerItem( g_coopWeapons[i] ) )
+          			p->GiveNamedItem( STRING( ALLOC_STRING( g_coopWeapons[i] ) ) );
+
+          	CoopRestorePlayer( p );
+          }
+
+          struct CoopPlayerSave
+          {
+          	int pending;
+          	float health, armor, o[3], a[3];
+          	int ammo[MAX_AMMO_SLOTS];
+          	char name[64];
+          };
+          static CoopPlayerSave g_saved[32];
+          static char g_savedMap[64];
+
+          // give a loaded player their own health, armor, ammo and position back, once
+          static void CoopRestorePlayer( CBasePlayer *p )
+          {
+          	for( int i = 0; i < 32; i++ )
+          	{
+          		CoopPlayerSave &s = g_saved[i];
+          		if( !s.pending || strcmp( s.name, STRING( p->pev->netname ) ) )
+          			continue;
+          		s.pending = 0;
+          		if( strcmp( g_savedMap, STRING( gpGlobals->mapname ) ) )
+          			return;
+          		p->pev->health = s.health;
+          		p->pev->armorvalue = s.armor;
+          		for( int j = 0; j < MAX_AMMO_SLOTS; j++ )
+          			p->m_rgAmmo[j] = s.ammo[j];
+          		UTIL_SetOrigin( p->pev, Vector( s.o[0], s.o[1], s.o[2] + 1 ) );
+          		p->pev->angles = Vector( s.a[0], s.a[1], s.a[2] );
+          		p->pev->fixangle = TRUE;
+          		return;
+          	}
+          }
+
+          static void CoopSavePath( char *path, const char *file )
+          {
+          	char dir[256];
+          	GET_GAME_DIR( dir );
+          	sprintf( path, "%s/%s", dir, file );
+          }
+
+          BOOL CoopWriteSave( const char *file, const char *map, BOOL withCheckpoint )
+          {
+          	char path[320];
+          	CoopSavePath( path, file );
+          	FILE *f = fopen( path, "w" );
+          	if( !f )
+          	{
+          		UTIL_ClientPrintAll( HUD_PRINTCENTER, "Save failed\n" );
+          		return FALSE;
+          	}
+
+          	int cp = withCheckpoint && CoopHasCheckpoint();
+          	fprintf( f, "%s %d %d %f %f %f %f %f %f\n", map, g_coopSuit, cp,
+          		g_cpOrigin.x, g_cpOrigin.y, g_cpOrigin.z, g_cpAngles.x, g_cpAngles.y, g_cpAngles.z );
+          	for( int i = 0; i < g_coopWeaponCount; i++ )
+          		fprintf( f, "W %s\n", g_coopWeapons[i] );
+
+          	for( int n = 1; n <= gpGlobals->maxClients; n++ )
+          	{
+          		CBasePlayer *p = (CBasePlayer *)UTIL_PlayerByIndex( n );
+          		if( !p || !STRING( p->pev->netname )[0] || !p->IsAlive() || p->IsObserver() )
+          			continue;
+          		fprintf( f, "P %f %f %f %f %f %f %f %f", p->pev->health, p->pev->armorvalue,
+          			p->pev->origin.x, p->pev->origin.y, p->pev->origin.z,
+          			p->pev->v_angle.x, p->pev->v_angle.y, p->pev->v_angle.z );
+          		for( int j = 0; j < MAX_AMMO_SLOTS; j++ )
+          			fprintf( f, " %d", p->m_rgAmmo[j] );
+          		fprintf( f, " %s\n", STRING( p->pev->netname ) );
+          	}
+          	fclose( f );
+          	return TRUE;
+          }
+
+          static BOOL CoopReadSave( const char *file )
+          {
+          	char path[320];
+          	CoopSavePath( path, file );
+          	FILE *f = fopen( path, "r" );
+          	if( !f )
+          		return FALSE;
+
+          	static char map[64];
+          	int suit, cp;
+          	float o[3], a[3];
+          	if( fscanf( f, "%63s %d %d %f %f %f %f %f %f", map, &suit, &cp, &o[0], &o[1], &o[2], &a[0], &a[1], &a[2] ) != 9
+          		|| !IS_MAP_VALID( map ) )
+          	{
+          		fclose( f );
+          		return FALSE;
+          	}
+
+          	g_coopSuit = suit;
+          	g_coopWeaponCount = 0;
+          	memset( g_saved, 0, sizeof( g_saved ) );
+          	strncpy( g_savedMap, map, sizeof( g_savedMap ) - 1 );
+          	char type[4];
+          	int count = 0;
+          	while( fscanf( f, "%3s", type ) == 1 )
+          	{
+          		if( type[0] == 'W' )
+          		{
+          			char name[32];
+          			if( fscanf( f, "%31s", name ) != 1 )
+          				break;
+          			CoopRememberWeapon( name );
+          			continue;
+          		}
+          		if( count >= 32 )
+          			break;
+          		CoopPlayerSave &s = g_saved[count];
+          		if( fscanf( f, "%f %f %f %f %f %f %f %f", &s.health, &s.armor,
+          			&s.o[0], &s.o[1], &s.o[2], &s.a[0], &s.a[1], &s.a[2] ) != 8 )
+          			break;
+          		for( int j = 0; j < MAX_AMMO_SLOTS; j++ )
+          			if( fscanf( f, "%d", &s.ammo[j] ) != 1 )
+          				s.ammo[j] = 0;
+          		if( fscanf( f, " %63[^\n]", s.name ) != 1 )
+          			break;
+          		s.pending = 1;
+          		count++;
+          	}
+          	fclose( f );
+
+          	g_cpMap[0] = 0;
+          	if( cp )
+          	{
+          		g_cpOrigin = Vector( o[0], o[1], o[2] );
+          		g_cpAngles = Vector( a[0], a[1], a[2] );
+          		strncpy( g_cpMap, map, sizeof( g_cpMap ) - 1 );
+          	}
+
+          	CHANGE_LEVEL( map, NULL );
+          	return TRUE;
+          }
+
+          void CoopLogJoin( edict_t *pEntity )
+          {
+          	char path[320], when[32];
+          	CoopSavePath( path, "coop_players.txt" );
+          	FILE *f = fopen( path, "a" );
+          	if( !f )
+          		return;
+          	time_t now = time( NULL );
+          	strftime( when, sizeof( when ), "%Y-%m-%d %H:%M", localtime( &now ) );
+          	fprintf( f, "%s  %s  %s\n", when, STRING( gpGlobals->mapname ), STRING( pEntity->v.netname ) );
+          	fclose( f );
+          }
+
+          int CoopSaveCommand( edict_t *pEntity, const char *cmd, const char *arg )
+          {
+          	BOOL save = !strcmp( cmd, "coopsave" );
+          	if( !save && strcmp( cmd, "coopload" ) )
+          		return 0;
+
+          	CBaseEntity *p = CBaseEntity::Instance( pEntity );
+          	if( ENTINDEX( pEntity ) != 1 )
+          		ClientPrint( p->pev, HUD_PRINTCENTER, "Only the host can save or load\n" );
+          	else if( save )
+          	{
+          		if( CoopWriteSave( "coop_save.txt", STRING( gpGlobals->mapname ), TRUE ) )
+          			UTIL_ClientPrintAll( HUD_PRINTCENTER, "Game saved\n" );
+          	}
+          	else if( !CoopReadSave( !strcmp( arg, "auto" ) ? "coop_auto.txt" : "coop_save.txt" ) )
+          		ClientPrint( p->pev, HUD_PRINTCENTER, "No save found\n" );
+
+          	return 1;
+          }
+          '''
+
+          with open("dlls/player.cpp", "a", encoding="latin-1") as f:
+              f.write(TEAM)
+          edit("dlls/player.cpp", r"void\s+CBasePlayer\s*::\s*Spawn\s*\(",
+               lambda m: "void CoopRememberWeapon( const char *name );\nvoid CoopTeamSync( CBasePlayer *p );\n\n" + m.group(0))
+          edit("dlls/player.cpp", r"void\s+CBasePlayer\s*::\s*PreThink\s*\([^)]*\)\s*\{",
+               lambda m: m.group(0) + "\n\tCoopTeamSync( this );\n")
+          edit("dlls/player.cpp", r"(int|BOOL)\s+CBasePlayer\s*::\s*AddPlayerItem\s*\(\s*CBasePlayerItem\s*\*\s*pItem\s*\)\s*\{",
+               lambda m: m.group(0) + "\n\tif( gpGlobals->maxClients > 1 )\n\t\tCoopRememberWeapon( STRING( pItem->pev->classname ) );\n")
+
+          edit("dlls/multiplay_gamerules.cpp", r"if\( intro \)\s*g_coopSuit = 0;",
+               lambda m: "if( intro )\n\t{\n\t\textern int g_coopWeaponCount;\n\t\tg_coopWeaponCount = 0;\n\t\tg_coopSuit = 0;\n\t}")
+
+          edit("dlls/client.cpp", r"void\s+ClientCommand\s*\(\s*edict_t",
+               lambda m: "int CoopSaveCommand( edict_t *pEntity, const char *cmd, const char *arg );\n\n" + m.group(0))
+          edit("dlls/client.cpp", r"if\( pEntity->pvPrivateData && CoopCheckpointCommand",
+               lambda m: "if( pEntity->pvPrivateData && CoopSaveCommand( pEntity, CMD_ARGV( 0 ), CMD_ARGV( 1 ) ) )\n\t\treturn;\n\t" + m.group(0))
+
+          edit("dlls/client.cpp", r"void\s+ClientPutInServer\s*\([^)]*\)\s*\{",
+               lambda m: "void CoopLogJoin( edict_t *pEntity );\n\n" + m.group(0) + "\n\tCoopLogJoin( pEntity );\n")
+
+          # autosave at each level change
+          edit("dlls/triggers.cpp", r"CHANGE_LEVEL\( m_szMapName, NULL \);",
+               lambda m: 'CoopWriteSave( "coop_auto.txt", m_szMapName, FALSE );\n\t\t\t' + m.group(0))
+          edit("dlls/triggers.cpp", r"// XASH:Multiplayer - wait",
+               lambda m: "BOOL CoopWriteSave( const char *file, const char *map, BOOL withCheckpoint );\n\n" + m.group(0))
           PATCH
           python3 patch.py
       - name: Build APK
@@ -113,10 +478,12 @@ jobs:
         run: |
           mkdir -p out/xashmp
           cp android/app/build/outputs/apk/debug/*.apk out/XASH-Multiplayer.apk
-          printf 'basedir "valve"\ngamedir "xashmp"\ntitle "XASH:Multiplayer"\n' > out/xashmp/gameinfo.txt
-          printf 'mp_allowmonsters 1\nmp_weaponstay 1\n' > out/xashmp/listenserver.cfg
+          printf 'basedir "valve"\ngamedir "xashmp"\ntitle "XASH:Multiplayer CO-OP"\nmp_entity "info_player_start"\n' > out/xashmp/gameinfo.txt
+          printf 'mp_allowmonsters 1\nmp_weaponstay 1\nmp_coop 1\n' > out/xashmp/listenserver.cfg
+          for m in "c0a0:Black Mesa Inbound" "c1a0:Anomalous Materials" "c1a1:Unforeseen Consequences" "c1a2:Office Complex" "c1a3:We've Got Hostiles" "c1a4:Blast Pit" "c2a1:Power Up" "c2a2:On A Rail" "c2a3:Apprehension" "c2a4:Residue Processing" "c2a4d:Questionable Ethics" "c2a5:Surface Tension" "c3a1:Forget About Freeman" "c3a2:Lambda Core" "c4a1:Xen" "c4a2:Gonarch's Lair" "c4a1a:Interloper" "c4a3:Nihilanth"; do
+            printf '%s "%s"\n' "${m%%:*}" "${m#*:}"
+          done > out/xashmp/maps.lst
       - uses: actions/upload-artifact@v4
         with:
           name: XASH-Multiplayer
           path: out
-
