@@ -1,1 +1,122 @@
+name: Build XASH Multiplayer
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: FWGS/hlsdk-portable
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Add co-op features and rename
+        run: |
+          cat > patch.py << 'PATCH'
+          import re, glob
+
+          def edit(path, pattern, repl, flags=0):
+              s = open(path, encoding="latin-1").read()
+              s, n = re.subn(pattern, repl, s, count=1, flags=flags)
+              if n != 1:
+                  raise SystemExit("PATCH FAILED in %s: %s" % (path, pattern))
+              open(path, "w", encoding="latin-1").write(s)
+
+          GATE = r'''
+          // XASH:Multiplayer - wait for all living players at level exits
+          static BOOL CoopGateReady( entvars_t *gate, CBaseEntity *pOther )
+          {
+          	if( !pOther->IsPlayer() || !pOther->IsAlive() )
+          		return FALSE;
+
+          	int total = 0, ready = 0;
+          	Vector range( 128, 128, 128 );
+          	Vector mins = gate->absmin - range;
+          	Vector maxs = gate->absmax + range;
+
+          	for( int i = 1; i <= gpGlobals->maxClients; i++ )
+          	{
+          		CBaseEntity *p = UTIL_PlayerByIndex( i );
+          		if( !p || !STRING( p->pev->netname )[0] || ( p->pev->flags & FL_SPECTATOR ) || !p->IsAlive() )
+          			continue;
+          		total++;
+          		Vector o = p->pev->origin;
+          		if( o.x >= mins.x && o.x <= maxs.x && o.y >= mins.y && o.y <= maxs.y && o.z >= mins.z && o.z <= maxs.z )
+          			ready++;
+          	}
+
+          	if( ready >= total )
+          		return TRUE;
+
+          	static float nextMessage = 0;
+          	if( gpGlobals->time >= nextMessage || nextMessage > gpGlobals->time + 2 )
+          	{
+          		nextMessage = gpGlobals->time + 1;
+          		char sReady[8], sTotal[8];
+          		sprintf( sReady, "%d", ready );
+          		sprintf( sTotal, "%d", total );
+          		UTIL_ClientPrintAll( HUD_PRINTCENTER, "Waiting for players %s/%s\n", sReady, sTotal );
+          	}
+
+          	// push back from thin, wall-like exits
+          	Vector size = gate->absmax - gate->absmin;
+          	Vector center = ( gate->absmin + gate->absmax ) * 0.5f;
+          	if( size.x <= size.y && size.x < 64 )
+          		pOther->pev->velocity.x = ( pOther->pev->origin.x < center.x ) ? -250 : 250;
+          	else if( size.y < 64 )
+          		pOther->pev->velocity.y = ( pOther->pev->origin.y < center.y ) ? -250 : 250;
+
+          	return FALSE;
+          }
+
+          '''
+
+          CALL = '''
+          	if( gpGlobals->maxClients > 1 )
+          	{
+          		if( CoopGateReady( pev, pOther ) )
+          		{
+          			SetTouch( NULL );
+          			CHANGE_LEVEL( m_szMapName, NULL );
+          		}
+          		return;
+          	}
+          '''
+
+          # 1. Barrier at level exits
+          edit("dlls/triggers.cpp", r"void\s+CChangeLevel\s*::\s*TouchChangeLevel\s*\([^)]*\)\s*\{",
+               lambda m: GATE + m.group(0) + CALL)
+
+          # 2. No friendly fire
+          edit("dlls/player.cpp", r"(int\s+CBasePlayer\s*::\s*TakeDamage\s*\([^)]*\)\s*\{)",
+               lambda m: m.group(1) + "\n\tif( pevAttacker && pevAttacker != pev && ( pevAttacker->flags & FL_CLIENT ) )\n\t\treturn 0;\n")
+
+          # 3. Rename the launcher
+          edit("android/app/build.gradle", r"(applicationId\s*=?\s*)([\"'])[^\"']*\2", r"\1\2su.xash.xashmp\2")
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          edit(manifest, r'android:label="[^"]*"', 'android:label="XASH:Multiplayer"')
+          edit(manifest, r'(su\.xash\.engine\.gamedir"\s+android:value=")[^"]*', r"\1xashmp")
+          main = glob.glob("android/**/MainActivity.java", recursive=True)[0]
+          edit(main, r'(putExtra\(\s*"gamedir"\s*,\s*)"[^"]*"', r'\1"xashmp"')
+          PATCH
+          python3 patch.py
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - name: Collect files
+        run: |
+          mkdir -p out/xashmp
+          cp android/app/build/outputs/apk/debug/*.apk out/XASH-Multiplayer.apk
+          printf 'basedir "valve"\ngamedir "xashmp"\ntitle "XASH:Multiplayer"\n' > out/xashmp/gameinfo.txt
+          printf 'mp_allowmonsters 1\nmp_weaponstay 1\n' > out/xashmp/listenserver.cfg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XASH-Multiplayer
+          path: out
 
